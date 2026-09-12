@@ -6,6 +6,8 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from AI import run_question
+
 # ============================================================
 # Configuration
 # ============================================================
@@ -1858,11 +1860,33 @@ if user_prompt:
 
     with st.chat_message("assistant"):
 
-        st.info("AI chat integration goes here.")
+        try:
 
-        st.session_state.chat_messages.append(
-            {
-                "role": "assistant",
-                "content": ("AI chat integration goes here."),
-            }
-        )
+            response = run_question(
+                user_prompt,
+                df_display,
+            )
+
+            answer = response["answer"]
+
+            st.markdown(answer)
+
+            st.session_state.chat_messages.append(
+                {
+                    "role": "assistant",
+                    "content": answer,
+                }
+            )
+
+        except Exception as exc:
+
+            answer = f"Sorry, I couldn't answer that question: {exc}"
+
+            st.error(answer)
+
+            st.session_state.chat_messages.append(
+                {
+                    "role": "assistant",
+                    "content": answer,
+                }
+            )

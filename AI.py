@@ -1,14 +1,21 @@
 from openai import OpenAI
 import argparse
 import json
+import itertools
+import sys
+import threading
 import time
 
 import pandas as pd
 import dotenv
 import yugiquery as yq
 
-MODEL = "moonshotai/kimi-k3"
-# MODEL = "mistralai/mistral-nemotron"
+# ============================================================
+# Configuration
+# ============================================================
+
+# MODEL = "moonshotai/kimi-k3"
+MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 BASE_URL = "https://integrate.api.nvidia.com/v1"
 
 MAX_RETRIES = 4
@@ -18,6 +25,11 @@ client = OpenAI(
     base_url=BASE_URL,
     api_key=dotenv.get_key("key.env", "API_KEY"),
 )
+
+
+# ============================================================
+# Dataset
+# ============================================================
 
 
 def load_cards_data():
@@ -30,12 +42,16 @@ def load_cards_data():
         "Name",
         "Card type",
         "Primary type",
+        "Secondary type",
+        "Monster type",
+        "Attribute",
         "ATK",
         "DEF",
         "Level/Rank/Link",
     ]
 
     missing = [column for column in required if column not in df.columns]
+
     if missing:
         raise RuntimeError(f"Missing columns: {missing}")
 
@@ -48,10 +64,46 @@ def load_cards_data():
         if df[column].dtype == "object":
             df[column] = df[column].fillna("").astype(str).str.strip()
 
-    if "Attribute" in df.columns:
-        df["Attribute"] = df["Attribute"].fillna("").astype(str).str.strip().str.upper()
+    df["Attribute"] = df["Attribute"].fillna("").astype(str).str.strip().str.upper()
 
     return df
+
+
+# ============================================================
+# Query schema
+# ============================================================
+
+CARD_COLUMNS = [
+    "Name",
+    "Card type",
+    "Primary type",
+    "Secondary type",
+    "Monster type",
+    "Attribute",
+    "ATK",
+    "DEF",
+    "Level/Rank/Link",
+]
+
+NUMERIC_COLUMNS = [
+    "ATK",
+    "DEF",
+    "Level/Rank/Link",
+]
+
+FILTER_OPERATORS = [
+    "equals",
+    "not_equals",
+    "contains",
+    "not_contains",
+    "greater_than",
+    "greater_or_equal",
+    "less_than",
+    "less_or_equal",
+    "between",
+    "in",
+    "not_in",
+]
 
 
 QUERY_TOOL = {
@@ -60,9 +112,9 @@ QUERY_TOOL = {
         "name": "query_cards",
         "description": (
             "Query the Yu-Gi-Oh card dataset. "
-            "Use filters to restrict cards, rank to find strongest/weakest "
-            "cards, aggregation for statistics, and grouping for statistics "
-            "by category."
+            "Use filters for conditions, rank for strongest/weakest "
+            "or top/bottom questions, and aggregation for statistics "
+            "such as averages and counts."
         ),
         "parameters": {
             "type": "object",
@@ -75,29 +127,31 @@ QUERY_TOOL = {
                         "properties": {
                             "column": {
                                 "type": "string",
-                                "description": "Exact dataset column name.",
+                                "enum": CARD_COLUMNS,
+                                "description": (
+                                    "Exact dataset column name. "
+                                    "Map the meaning of the user's condition "
+                                    "to the appropriate column."
+                                ),
                             },
                             "operator": {
                                 "type": "string",
-                                "enum": [
-                                    "equals",
-                                    "not_equals",
-                                    "contains",
-                                    "not_contains",
-                                    "greater_than",
-                                    "greater_or_equal",
-                                    "less_than",
-                                    "less_or_equal",
-                                    "between",
-                                    "in",
-                                    "not_in",
-                                ],
+                                "enum": FILTER_OPERATORS,
+                                "description": (
+                                    "Comparison operator. "
+                                    "equals/not_equals use one scalar value. "
+                                    "in/not_in use a list of values. "
+                                    "between uses exactly two values."
+                                ),
                             },
                             "value": {
                                 "description": (
                                     "Value to compare against. "
-                                    "Use a two-element array for between "
-                                    "and an array for in/not_in."
+                                    "For equals, not_equals, contains, "
+                                    "not_contains and numeric comparisons, "
+                                    "use one scalar value. "
+                                    "For between, use exactly two values. "
+                                    "For in/not_in, use a list of values."
                                 ),
                             },
                         },
@@ -115,7 +169,8 @@ QUERY_TOOL = {
                     "properties": {
                         "column": {
                             "type": "string",
-                            "description": "Exact numerical column name.",
+                            "enum": NUMERIC_COLUMNS,
+                            "description": "Numerical column to rank by.",
                         },
                         "direction": {
                             "type": "string",
@@ -134,13 +189,16 @@ QUERY_TOOL = {
                     "description": (
                         "Calculate a statistic such as an average, total, "
                         "minimum, maximum or count. "
-                        "Use null when no statistic is requested."
+                        "Use null when no statistic is requested. "
+                        "When aggregation is used, select MUST be an empty "
+                        "list because aggregation changes the result shape."
                     ),
                     "properties": {
                         "column": {
                             "type": ["string", "null"],
+                            "enum": NUMERIC_COLUMNS + [None],
                             "description": (
-                                "Exact numerical column name. " "Use null for count."
+                                "Numerical column to aggregate. " "For count, use null."
                             ),
                         },
                         "function": {
@@ -157,10 +215,11 @@ QUERY_TOOL = {
                         "group_by": {
                             "type": "array",
                             "description": (
-                                "Columns to group by. Empty for one " "overall value."
+                                "Columns to group by. " "Empty for one overall value."
                             ),
                             "items": {
                                 "type": "string",
+                                "enum": CARD_COLUMNS,
                             },
                         },
                     },
@@ -169,9 +228,15 @@ QUERY_TOOL = {
                 },
                 "select": {
                     "type": "array",
-                    "description": "Columns to return.",
+                    "description": (
+                        "Actual dataset columns to return from an "
+                        "unaggregated card query. "
+                        "When aggregation is used, this MUST be []. "
+                        "Never use wildcards, expressions or patterns."
+                    ),
                     "items": {
                         "type": "string",
+                        "enum": CARD_COLUMNS,
                     },
                 },
                 "limit": {
@@ -196,60 +261,228 @@ QUERY_TOOL = {
 }
 
 
-def build_system_prompt(df):
-    columns = list(df.columns)
+# ============================================================
+# System prompt
+# ============================================================
 
-    return f"""
-Translate the user's Yu-Gi-Oh question into one query_cards tool call.
 
-Dataset columns:
-{columns}
+def build_system_prompt() -> str:
+    return """
+You are a query planner for a Yu-Gi-Oh! card database.
 
-Semantic mappings:
-- "monster" means Card type = "Monster Card".
-- Dragon, Warrior, Spellcaster, etc. refer to Race.
-- DARK, LIGHT, FIRE, WATER, EARTH, WIND, DIVINE refer to Attribute.
-- Fusion, Synchro, Xyz, Link, Ritual, Effect, Normal, etc. refer to Primary type.
-- Level, Rank and Link rating use Level/Rank/Link.
-- ATK and DEF refer to their respective columns.
+Translate the user's question into exactly one structured query using
+the provided tool. Do not answer the question or explain your reasoning.
+Return only the tool call.
 
-Rules:
-- Understand the meaning of the question rather than matching keywords.
-- Use filters for conditions.
-- Apply filters before ranking or aggregation.
-- "strongest" means highest ATK unless another stat is specified.
-- "weakest" means lowest ATK unless another stat is specified.
-- Use rank for highest, lowest, strongest, weakest, top N and bottom N.
-- Use aggregation for averages, totals, minima, maxima and counts.
-- "how many" means aggregation with function count.
-- For count queries, use column null and leave select empty.
-- Use group_by when the question asks for a statistic for each category.
-- Do not use aggregation for a ranking question unless the question also
-  explicitly asks for a statistic.
-- Set aggregation to null when no aggregation is needed.
-- Set rank to null when no ranking is needed.
-- Do not invent column names or values.
-- Use exact dataset column names.
-- For ranked cards, select Name and the ranking column.
-- Do not calculate the answer yourself. Express the required operation
-  in the tool call.
+============================================================
+SCHEMA
+============================================================
+
+Use these dataset fields exactly:
+
+- Name: card name
+- Card type: broad card category, with values such as Monster Card,
+  Spell Card, Trap Card
+- Primary type: primary subtype, with values such as Effect Monster,
+  Normal Monster, Fusion Monster, Synchro Monster, Xyz Monster,
+  Link Monster, Ritual Monster
+- Secondary type: additional subtype, e.g. Flip, Gemini, Union
+- Monster type: monster species/type, e.g. Dragon, Warrior, Spellcaster,
+  Machine, Zombie
+- Attribute: monster attribute, e.g. DARK, LIGHT, FIRE, WATER, EARTH,
+  WIND, DIVINE
+- ATK: attack points
+- DEF: defence points
+- Level/Rank/Link: the numeric Level, Rank, or Link rating
+
+Level/Rank/Link is one column but has different meanings:
+
+- Xyz monsters -> Rank
+- Link monsters -> Link rating
+- other monsters -> Level
+
+Use Primary type when needed to distinguish these meanings.
+
+Examples:
+
+- "Rank 4 Xyz monster" ->
+  Primary type = "Xyz Monster" AND Level/Rank/Link = 4
+- "Link-2" ->
+  Primary type = "Link Monster" AND Level/Rank/Link = 2
+- "Level 4" ->
+  Level/Rank/Link = 4
+
+============================================================
+SEMANTICS
+============================================================
+
+Map each condition to the field representing its meaning.
+
+- "monster" as a broad category -> Card type = "Monster Card"
+- monster species/type such as Dragon, Warrior, Spellcaster, Machine,
+  or Zombie -> Monster type
+- attribute such as DARK, LIGHT, FIRE, WATER, EARTH, WIND, or DIVINE ->
+  Attribute
+- primary subtype such as Effect Monster, Normal Monster, Fusion Monster,
+  Synchro Monster, Xyz Monster, Link Monster, or Ritual Monster ->
+  Primary type
+- additional subtype such as Flip, Gemini, or Union -> Secondary type
+
+These categories are distinct. A value that is itself a Primary type
+must always use Primary type, even when it contains the word "Monster".
+
+Examples:
+
+- "Dragon monster" -> Monster type = "Dragon"
+- "Warrior monster" -> Monster type = "Warrior"
+- "Spellcaster monster" -> Monster type = "Spellcaster"
+- "Effect monster" -> Primary type = "Effect Monster"
+- "Normal monster" -> Primary type = "Normal Monster"
+- "Fusion monster" -> Primary type = "Fusion Monster"
+- "Synchro monster" -> Primary type = "Synchro Monster"
+- "Xyz monster" -> Primary type = "Xyz Monster"
+- "Link monster" -> Primary type = "Link Monster"
+- "Ritual monster" -> Primary type = "Ritual Monster"
+
+Do not map "Effect Monster", "Normal Monster", "Fusion Monster",
+"Synchro Monster", "Xyz Monster", "Link Monster", or "Ritual Monster"
+to Monster type. These are Primary type values.
+
+Do not confuse the word "monster" with Monster type. The complete
+term determines the field. For example, "Dragon monster" means
+Monster type = "Dragon", while "Fusion monster" means
+Primary type = "Fusion Monster".
+
+Do not infer a field from the word "monster" alone. Determine the
+field from the complete term describing the monster.
+
+Every explicit condition in the user's question must be represented
+in the query. Never omit a condition because the query also contains
+a ranking, aggregation, or other condition.
+
+Do not add filters that were not requested. Do not add redundant
+filters implied by another condition. For example, "Effect Monster"
+does not require an additional Card type = "Monster Card" filter.
+
+Named categorical values are exact dataset values and must use equals.
+Preserve the dataset's capitalization and spelling exactly. Use
+contains only when the user explicitly asks for partial text matching.
+
+============================================================
+NUMERIC CONDITIONS
+============================================================
+
+Use:
+
+- ATK for attack strength
+- DEF for defence strength
+- Level/Rank/Link for Level, Rank, or Link comparisons
+
+A numeric condition must be applied to the field named or implied by
+the number, never to a categorical field.
+
+For example:
+"FIRE monsters with between 1000 and 2000 ATK" ->
+Attribute = "FIRE" AND ATK between [1000, 2000].
+
+Never apply numeric operators to Attribute, Monster type, Primary type,
+Secondary type, or Card type.
+
+A number explicitly attached to Level, Rank, or Link is an equality
+condition unless the user explicitly specifies a comparison or range.
+
+Examples:
+
+- "at least 2500 ATK" -> ATK greater_or_equal 2500
+- "less than 2000 DEF" -> DEF less_than 2000
+- "between 1000 and 2000 ATK" -> ATK between [1000, 2000]
+- "Level 4" -> Level/Rank/Link equals 4
+
+Operators:
+
+- equals, not_equals, contains, not_contains,
+  greater_than, greater_or_equal, less_than, less_or_equal
+  -> scalar value
+- between -> exactly two values
+- in, not_in -> list of values
+
+For categorical conditions, use equals for one value and in/not_in
+only when the user specifies multiple categorical values.
+
+============================================================
+RANKING
+============================================================
+
+"strongest", "highest", or "best" without another specified statistic
+means highest ATK.
+
+"weakest", "lowest", or "worst" without another specified statistic
+means lowest ATK.
+
+For ranking:
+
+- highest/top/strongest -> descending
+- lowest/bottom/weakest -> ascending
+
+"top N", "N strongest", "N weakest", etc. use rank.limit = N.
+
+The rank limit and final limit are different:
+
+- rank.limit = the requested ranking threshold
+- limit = an independent final row cap
+
+Do not set limit merely because the user asks for a ranking.
+For "top N" or "N strongest", use rank.limit = N and limit = null.
+
+Ranking is tie-aware: if multiple rows are tied at the cutoff rank,
+return all rows sharing that cutoff value.
+
+Example:
+"What card has the highest ATK?" ->
+rank.column = ATK, rank.direction = desc, rank.limit = 1,
+limit = null.
+
+============================================================
+AGGREGATION AND SELECTION
+============================================================
+
+For "how many", use:
+
+- aggregation.function = count
+- aggregation.column = null
+- select = []
+
+For average/mean, sum, median, minimum, or maximum, aggregate the
+requested column and use select = [].
+
+Do not use aggregation when returning individual cards.
+
+For unaggregated queries, select the fields needed to answer the
+question. For ranked card queries, normally include Name and the
+ranking column.
+
+============================================================
+OUTPUT
+============================================================
+
+Use only fields from the schema above.
+
+Preserve every explicit condition from the user's question.
+Do not invent conditions.
+Do not omit conditions.
+Do not use approximate or alternative categorical values.
+
+The query is interpreted as:
+
+filters -> ranking -> aggregation -> selection -> final limit
+
+Return exactly one structured query through the tool.
 """.strip()
 
 
-FILTER_OPERATORS = {
-    "equals",
-    "not_equals",
-    "contains",
-    "not_contains",
-    "greater_than",
-    "greater_or_equal",
-    "less_than",
-    "less_or_equal",
-    "between",
-    "in",
-    "not_in",
-}
-
+# ============================================================
+# Query validation
+# ============================================================
 
 AGGREGATIONS = {
     "count",
@@ -289,6 +522,19 @@ def validate_query(query, df):
             raise ValueError("Filter is missing value.")
 
         value = item["value"]
+
+        if operator in {
+            "equals",
+            "not_equals",
+            "contains",
+            "not_contains",
+            "greater_than",
+            "greater_or_equal",
+            "less_than",
+            "less_or_equal",
+        }:
+            if isinstance(value, list):
+                raise ValueError(f"{operator} requires a scalar value, " "not a list.")
 
         if operator == "between":
             if not isinstance(value, list) or len(value) != 2:
@@ -345,6 +591,14 @@ def validate_query(query, df):
             if group_column not in columns:
                 raise ValueError(f"Unknown group_by column: {group_column}")
 
+        # Aggregation changes the result shape. The executor currently
+        # returns the aggregation result directly, so individual dataset
+        # columns cannot be selected afterwards.
+        select = query.get("select")
+
+        if select != []:
+            raise ValueError("select must be [] when aggregation is used.")
+
     select = query.get("select")
 
     if not isinstance(select, list):
@@ -361,6 +615,11 @@ def validate_query(query, df):
             raise ValueError("limit must be a positive integer.")
 
     return query
+
+
+# ============================================================
+# Query execution
+# ============================================================
 
 
 def apply_filter(df, item):
@@ -452,9 +711,23 @@ def apply_aggregation(df, aggregation):
 
     if group_by:
         if function == "count":
-            return df.groupby(group_by, dropna=False).size().reset_index(name="count")
+            return (
+                df.groupby(
+                    group_by,
+                    dropna=False,
+                )
+                .size()
+                .reset_index(name="count")
+            )
 
-        return df.groupby(group_by, dropna=False)[column].agg(function).reset_index()
+        return (
+            df.groupby(
+                group_by,
+                dropna=False,
+            )[column]
+            .agg(function)
+            .reset_index()
+        )
 
     if function == "count":
         return pd.DataFrame({"count": [len(df)]})
@@ -475,7 +748,10 @@ def execute_query(query, df):
         result = apply_filter(result, item)
 
     if query["rank"] is not None:
-        result = apply_rank(result, query["rank"])
+        result = apply_rank(
+            result,
+            query["rank"],
+        )
 
     if query["aggregation"] is not None:
         result = apply_aggregation(
@@ -500,15 +776,65 @@ def execute_query(query, df):
     return result.reset_index(drop=True)
 
 
+# ============================================================
+# Terminal spinner
+# ============================================================
+
+
+class Spinner:
+    def __init__(self, message="Thinking"):
+        self.message = message
+        self.running = False
+        self.thread = None
+
+    def _run(self):
+        frames = itertools.cycle(["◐", "◓", "◑", "◒"])
+
+        while self.running:
+            frame = next(frames)
+
+            sys.stdout.write(f"\r{self.message} {frame}")
+            sys.stdout.flush()
+
+            time.sleep(0.12)
+
+    def start(self):
+        self.running = True
+
+        self.thread = threading.Thread(
+            target=self._run,
+            daemon=True,
+        )
+
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+
+        if self.thread is not None:
+            self.thread.join()
+
+        sys.stdout.write("\r" + " " * 40 + "\r")
+        sys.stdout.flush()
+
+
+# ============================================================
+# LLM query generation
+# ============================================================
+
+
 def generate_query(question, df):
     for attempt in range(MAX_RETRIES + 1):
+        spinner = Spinner("Thinking")
+        spinner.start()
+
         try:
             response = client.chat.completions.create(
                 model=MODEL,
                 messages=[
                     {
                         "role": "system",
-                        "content": build_system_prompt(df),
+                        "content": build_system_prompt(),
                     },
                     {
                         "role": "user",
@@ -526,35 +852,12 @@ def generate_query(question, df):
                 extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             )
 
-            if response.usage:
-                print(
-                    "\nUsage: "
-                    f"{response.usage.prompt_tokens:,} input, "
-                    f"{response.usage.completion_tokens:,} output, "
-                    f"{response.usage.total_tokens:,} total"
-                )
-
-            message = response.choices[0].message
-
-            if not message.tool_calls:
-                raise ValueError("Model did not produce a query.")
-
-            tool_call = message.tool_calls[0]
-
-            if tool_call.function.name != "query_cards":
-                raise ValueError(f"Unexpected tool: {tool_call.function.name}")
-
-            try:
-                query = json.loads(tool_call.function.arguments)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    "Model returned invalid tool arguments: " f"{exc}"
-                ) from exc
-
-            return validate_query(query, df)
-
         except Exception as exc:
-            status_code = getattr(exc, "status_code", None)
+            status_code = getattr(
+                exc,
+                "status_code",
+                None,
+            )
 
             if status_code != 429:
                 raise
@@ -566,11 +869,51 @@ def generate_query(question, df):
 
             delay = RETRY_DELAYS[attempt]
 
-            print(f"\nRate limited by NVIDIA. " f"Retrying in {delay} seconds...")
+            print(f"Rate limited by NVIDIA. " f"Retrying in {delay} seconds...")
 
             time.sleep(delay)
+            continue
+
+        finally:
+            spinner.stop()
+
+        if response.usage:
+            print(
+                "\nUsage: "
+                f"{response.usage.prompt_tokens:,} input, "
+                f"{response.usage.completion_tokens:,} output, "
+                f"{response.usage.total_tokens:,} total"
+            )
+
+        message = response.choices[0].message
+
+        if not message.tool_calls:
+            raise ValueError("Model did not produce a query.")
+
+        tool_call = message.tool_calls[0]
+
+        if tool_call.function.name != "query_cards":
+            raise ValueError(f"Unexpected tool: {tool_call.function.name}")
+
+        try:
+            query = json.loads(tool_call.function.arguments)
+
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "Model returned invalid tool arguments: " f"{exc}"
+            ) from exc
+
+        return validate_query(
+            query,
+            df,
+        )
 
     raise RuntimeError("Unexpected retry state.")
+
+
+# ============================================================
+# Answer formatting
+# ============================================================
 
 
 def format_number(value):
@@ -598,76 +941,55 @@ def format_names(names):
     return ", ".join(names[:-1]) + f", and {names[-1]}"
 
 
-def format_answer(question, query, result):
+def format_answer(query, result):
     if result.empty:
         return "No matching cards were found."
 
     aggregation = query["aggregation"]
     rank = query["rank"]
 
-    if aggregation and aggregation["function"] == "count":
-        if aggregation["group_by"]:
-            group_columns = aggregation["group_by"]
-            value_column = "count"
+    if aggregation:
+        function = aggregation["function"]
+        column = aggregation["column"]
+        group_by = aggregation["group_by"]
+
+        if function == "count":
+            if group_by:
+                parts = []
+
+                for _, row in result.iterrows():
+                    label = " / ".join(str(row[column]) for column in group_by)
+                    parts.append(f"{label}: {int(row['count']):,}")
+
+                return "; ".join(parts) + "."
+
+            return f"There are {int(result.iloc[0]['count']):,} matching cards."
+
+        labels = {
+            "mean": "average",
+            "median": "median",
+            "sum": "total",
+            "min": "minimum",
+            "max": "maximum",
+        }
+
+        label = labels.get(function, function)
+
+        if group_by:
             parts = []
 
             for _, row in result.iterrows():
-                groups = [str(row[column]) for column in group_columns]
+                group = " / ".join(str(row[column_name]) for column_name in group_by)
+                parts.append(f"{group}: {format_number(row[column])}")
 
-                label = " / ".join(groups)
+            return (
+                f"The {label} {column} by "
+                f"{', '.join(group_by)} is: " + "; ".join(parts) + "."
+            )
 
-                parts.append(f"{label}: {int(row[value_column]):,}")
-
-            return "; ".join(parts) + "."
-
-        count = int(result.iloc[0]["count"])
-
-        return f"There are {count:,} matching cards."
-
-    if aggregation and aggregation["group_by"]:
-        column = aggregation["column"]
-        function = aggregation["function"]
-
-        labels = {
-            "mean": "average",
-            "median": "median",
-            "sum": "total",
-            "min": "minimum",
-            "max": "maximum",
-        }
-
-        label = labels.get(function, function)
-        group_columns = aggregation["group_by"]
-        parts = []
-
-        for _, row in result.iterrows():
-            groups = [str(row[group_column]) for group_column in group_columns]
-
-            group_text = " / ".join(groups)
-
-            parts.append(f"{group_text}: {format_number(row[column])}")
-
-        return (
-            f"The {label} {column} by "
-            f"{', '.join(group_columns)} is: " + "; ".join(parts) + "."
-        )
-
-    if aggregation:
-        column = aggregation["column"]
-        function = aggregation["function"]
-
-        labels = {
-            "mean": "average",
-            "median": "median",
-            "sum": "total",
-            "min": "minimum",
-            "max": "maximum",
-        }
-
-        label = labels.get(function, function)
         value = result.iloc[0][column]
 
-        return f"The {label} {column} is " f"{format_number(value)}."
+        return f"The {label} {column} is {format_number(value)}."
 
     if rank:
         column = rank["column"]
@@ -677,45 +999,89 @@ def format_answer(question, query, result):
 
         if "Name" in result.columns:
             names = result["Name"].tolist()
-            value = format_number(result.iloc[0][column])
+            values = result[column].tolist()
 
             if len(names) == 1:
-                return f"{names[0]} has the {adjective} " f"{column}, at {value}."
+                return (
+                    f"{names[0]} has the {adjective} "
+                    f"{column}, at {format_number(values[0])}."
+                )
+
+            value_groups = []
+
+            for value, group in result.groupby(
+                column,
+                sort=False,
+                dropna=False,
+            ):
+                value_groups.append(
+                    (
+                        format_number(value),
+                        group["Name"].tolist(),
+                    )
+                )
+
+            parts = [
+                f"{format_names(names)} at {value}" for value, names in value_groups
+            ]
 
             return (
-                f"The cards with the {adjective} {column} "
-                f"are {format_names(names)}, "
-                f"all at {value}."
+                f"The cards with the {adjective} "
+                f"{column} are: " + "; ".join(parts) + "."
             )
 
     if "Name" in result.columns:
         if len(result) == 1:
             row = result.iloc[0]
-            details = []
-
-            for column in result.columns:
-                if column != "Name":
-                    details.append(f"{column}: " f"{format_number(row[column])}")
+            details = [
+                f"{column}: {format_number(row[column])}"
+                for column in result.columns
+                if column != "Name"
+            ]
 
             if details:
                 return f"{row['Name']}: " + ", ".join(details) + "."
 
             return str(row["Name"])
 
-        return "Matching cards: " + format_names(result["Name"].tolist()) + "."
+        names = result["Name"].tolist()
+
+        if len(names) <= 10:
+            return "Matching cards: " + format_names(names) + "."
+
+        return (
+            f"Found {len(names):,} matching cards. "
+            f"The first 10 are: {format_names(names[:10])}."
+        )
 
     return result.to_string(index=False)
+
+
+# ============================================================
+# CLI
+# ============================================================
 
 
 def run_question(question, df):
     print(f"\nQuestion: {question}")
 
-    query = generate_query(question, df)
+    query = generate_query(
+        question,
+        df,
+    )
 
     print("\nQuery:")
-    print(json.dumps(query, indent=2))
+    print(
+        json.dumps(
+            query,
+            indent=2,
+        )
+    )
 
-    result = execute_query(query, df)
+    result = execute_query(
+        query,
+        df,
+    )
 
     print("\nResult:")
 
@@ -725,7 +1091,6 @@ def run_question(question, df):
         print(result.to_string(index=False))
 
     answer = format_answer(
-        question,
         query,
         result,
     )
@@ -783,7 +1148,7 @@ def main():
         print(f"\nRunning {len(args.batch)} questions...")
 
         if args.batch_delay > 0:
-            print(f"Batch delay: {args.batch_delay:g} seconds")
+            print(f"Batch delay: " f"{args.batch_delay:g} seconds")
 
         for number, question in enumerate(
             args.batch,
@@ -793,7 +1158,10 @@ def main():
             print(f"Question {number}/{len(args.batch)}")
 
             try:
-                run_question(question, df)
+                run_question(
+                    question,
+                    df,
+                )
 
             except Exception as exc:
                 print(f"\nError: {exc}")
@@ -807,7 +1175,10 @@ def main():
         return
 
     if args.question:
-        run_question(args.question, df)
+        run_question(
+            args.question,
+            df,
+        )
         return
 
     while True:
@@ -821,11 +1192,17 @@ def main():
         if not question:
             continue
 
-        if question.lower() in {"exit", "quit"}:
+        if question.lower() in {
+            "exit",
+            "quit",
+        }:
             break
 
         try:
-            run_question(question, df)
+            run_question(
+                question,
+                df,
+            )
 
         except Exception as exc:
             print(f"\nError: {exc}")
