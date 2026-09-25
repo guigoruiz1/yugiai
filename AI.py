@@ -10,6 +10,7 @@ import pandas as pd
 import dotenv
 import yugiquery as yq
 
+
 # ============================================================
 # Configuration
 # ============================================================
@@ -57,14 +58,25 @@ def load_cards_data():
 
     df = df.copy()
 
-    for column in ["ATK", "DEF", "Level/Rank/Link"]:
-        df[column] = pd.to_numeric(df[column], errors="coerce")
-
+    # Preserve the original values in numeric columns, including
+    # literal "?" values. Numeric operations coerce these columns
+    # temporarily when needed.
     for column in df.columns:
         if df[column].dtype == "object":
-            df[column] = df[column].fillna("").astype(str).str.strip()
+            df[column] = (
+                df[column]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+            )
 
-    df["Attribute"] = df["Attribute"].fillna("").astype(str).str.strip().str.upper()
+    df["Attribute"] = (
+        df["Attribute"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+        .str.upper()
+    )
 
     return df
 
@@ -198,7 +210,8 @@ QUERY_TOOL = {
                             "type": ["string", "null"],
                             "enum": NUMERIC_COLUMNS + [None],
                             "description": (
-                                "Numerical column to aggregate. " "For count, use null."
+                                "Numerical column to aggregate. "
+                                "For count, use null."
                             ),
                         },
                         "function": {
@@ -215,7 +228,8 @@ QUERY_TOOL = {
                         "group_by": {
                             "type": "array",
                             "description": (
-                                "Columns to group by. " "Empty for one overall value."
+                                "Columns to group by. "
+                                "Empty for one overall value."
                             ),
                             "items": {
                                 "type": "string",
@@ -369,6 +383,39 @@ Preserve the dataset's capitalization and spelling exactly. Use
 contains only when the user explicitly asks for partial text matching.
 
 ============================================================
+UNKNOWN AND "?" VALUES
+============================================================
+
+The dataset may contain the literal value "?" in any column, including
+numeric columns such as ATK, DEF, and Level/Rank/Link.
+
+"?" is a real dataset value meaning that the value is unknown,
+unavailable, or represented as "?". It is NOT a request to discard
+the row.
+
+When the user explicitly asks for cards whose value is "?",
+filter using equality against the literal string "?".
+
+Examples:
+
+- "monsters with ? ATK" ->
+  ATK equals "?"
+- "cards with unknown DEF" ->
+  DEF equals "?"
+- "how many monsters have ? ATK" ->
+  filters include ATK equals "?"
+  and aggregation.function = count
+- "cards with ATK of ? or 0" ->
+  ATK in ["?", 0]
+
+Do not replace "?" with null, NaN, an empty string, zero, or any
+other value.
+
+For numeric comparisons, ranking, and numeric aggregations, "?"
+cannot be interpreted as a number and should therefore be excluded
+from that numeric operation.
+
+============================================================
 NUMERIC CONDITIONS
 ============================================================
 
@@ -437,6 +484,9 @@ For "top N" or "N strongest", use rank.limit = N and limit = null.
 Ranking is tie-aware: if multiple rows are tied at the cutoff rank,
 return all rows sharing that cutoff value.
 
+Values that are "?" cannot participate in numeric ranking and should
+be excluded from the ranking.
+
 Example:
 "What card has the highest ATK?" ->
 rank.column = ATK, rank.direction = desc, rank.limit = 1,
@@ -452,8 +502,13 @@ For "how many", use:
 - aggregation.column = null
 - select = []
 
+Count counts matching rows, including rows whose numeric fields
+contain "?". A count query should only exclude such rows if the user
+explicitly filters them out.
+
 For average/mean, sum, median, minimum, or maximum, aggregate the
-requested column and use select = [].
+requested numeric column. Literal "?" values cannot participate in
+these numeric calculations and are ignored by the numeric operation.
 
 Do not use aggregation when returning individual cards.
 
@@ -534,15 +589,22 @@ def validate_query(query, df):
             "less_or_equal",
         }:
             if isinstance(value, list):
-                raise ValueError(f"{operator} requires a scalar value, " "not a list.")
+                raise ValueError(
+                    f"{operator} requires a scalar value, "
+                    "not a list."
+                )
 
         if operator == "between":
             if not isinstance(value, list) or len(value) != 2:
-                raise ValueError("between requires exactly two values.")
+                raise ValueError(
+                    "between requires exactly two values."
+                )
 
         if operator in {"in", "not_in"}:
             if not isinstance(value, list):
-                raise ValueError(f"{operator} requires a list.")
+                raise ValueError(
+                    f"{operator} requires a list."
+                )
 
     rank = query.get("rank")
 
@@ -551,45 +613,63 @@ def validate_query(query, df):
             raise ValueError("rank must be an object.")
 
         if rank.get("column") not in columns:
-            raise ValueError(f"Unknown ranking column: {rank.get('column')}")
+            raise ValueError(
+                f"Unknown ranking column: {rank.get('column')}"
+            )
 
         if rank.get("direction") not in {"asc", "desc"}:
-            raise ValueError("rank direction must be asc or desc.")
+            raise ValueError(
+                "rank direction must be asc or desc."
+            )
 
         if (
             not isinstance(rank.get("limit"), int)
             or isinstance(rank.get("limit"), bool)
             or rank["limit"] <= 0
         ):
-            raise ValueError("rank limit must be a positive integer.")
+            raise ValueError(
+                "rank limit must be a positive integer."
+            )
 
     aggregation = query.get("aggregation")
 
     if aggregation is not None:
         if not isinstance(aggregation, dict):
-            raise ValueError("aggregation must be an object.")
+            raise ValueError(
+                "aggregation must be an object."
+            )
 
         function = aggregation.get("function")
 
         if function not in AGGREGATIONS:
-            raise ValueError(f"Unknown aggregation: {function}")
+            raise ValueError(
+                f"Unknown aggregation: {function}"
+            )
 
         column = aggregation.get("column")
 
         if function == "count":
             if column is not None:
-                raise ValueError("Count aggregation must use column=null.")
+                raise ValueError(
+                    "Count aggregation must use column=null."
+                )
         elif column not in columns:
-            raise ValueError(f"Unknown aggregation column: {column}")
+            raise ValueError(
+                f"Unknown aggregation column: {column}"
+            )
 
         group_by = aggregation.get("group_by")
 
         if not isinstance(group_by, list):
-            raise ValueError("group_by must be a list.")
+            raise ValueError(
+                "group_by must be a list."
+            )
 
         for group_column in group_by:
             if group_column not in columns:
-                raise ValueError(f"Unknown group_by column: {group_column}")
+                raise ValueError(
+                    f"Unknown group_by column: {group_column}"
+                )
 
         # Aggregation changes the result shape. The executor currently
         # returns the aggregation result directly, so individual dataset
@@ -597,7 +677,9 @@ def validate_query(query, df):
         select = query.get("select")
 
         if select != []:
-            raise ValueError("select must be [] when aggregation is used.")
+            raise ValueError(
+                "select must be [] when aggregation is used."
+            )
 
     select = query.get("select")
 
@@ -606,15 +688,87 @@ def validate_query(query, df):
 
     for column in select:
         if column not in columns:
-            raise ValueError(f"Unknown selected column: {column}")
+            raise ValueError(
+                f"Unknown selected column: {column}"
+            )
 
     limit = query.get("limit")
 
     if limit is not None:
-        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
-            raise ValueError("limit must be a positive integer.")
+        if (
+            not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or limit <= 0
+        ):
+            raise ValueError(
+                "limit must be a positive integer."
+            )
 
     return query
+
+
+# ============================================================
+# Dashboard query
+# ============================================================
+
+
+def build_dashboard_query(query, df):
+    """
+    Build the query used to determine which underlying dataset rows
+    should be displayed in the dashboard.
+
+    The AI query may contain aggregation and column selection because
+    those operations are useful for answering the question. They are
+    not appropriate for the dashboard's row-level display.
+
+    The dashboard therefore keeps:
+
+    - filters
+    - ranking
+    - final limit
+
+    and removes:
+
+    - aggregation
+    - select
+    """
+
+    dashboard_query = {
+        "filters": [item.copy() for item in query["filters"]],
+        "rank": (
+            query["rank"].copy()
+            if query["rank"] is not None
+            else None
+        ),
+        "aggregation": None,
+        "select": [],
+        "limit": query["limit"],
+    }
+
+    return validate_query(
+        dashboard_query,
+        df,
+    )
+
+
+# ============================================================
+# Numeric helpers
+# ============================================================
+
+
+def numeric_series(series):
+    """
+    Return a temporary numeric representation of a series.
+
+    Literal values such as "?" are preserved in the original dataframe
+    but become NaN here so that they do not participate in numeric
+    comparisons, ranking, or aggregation.
+    """
+
+    return pd.to_numeric(
+        series,
+        errors="coerce",
+    )
 
 
 # ============================================================
@@ -627,6 +781,99 @@ def apply_filter(df, item):
     operator = item["operator"]
     value = item["value"]
     series = df[column]
+
+    # Numeric columns are stored in their original form so that literal
+    # "?" values are preserved. For numeric equality and membership
+    # filters, compare through a temporary numeric representation.
+    #
+    # Literal "?" remains a real value and is handled explicitly.
+    if column in NUMERIC_COLUMNS:
+        numeric = numeric_series(series)
+
+        if operator == "equals":
+            if value == "?":
+                mask = series == "?"
+            else:
+                mask = numeric == value
+
+        elif operator == "not_equals":
+            if value == "?":
+                mask = series != "?"
+            else:
+                mask = numeric.notna() & (numeric != value)
+
+        elif operator == "in":
+            numeric_values = [
+                item
+                for item in value
+                if item != "?"
+            ]
+
+            mask = numeric.isin(numeric_values)
+
+            if "?" in value:
+                mask = mask | (series == "?")
+
+        elif operator == "not_in":
+            numeric_values = [
+                item
+                for item in value
+                if item != "?"
+            ]
+
+            mask = numeric.notna() & ~numeric.isin(
+                numeric_values
+            )
+
+            if "?" in value:
+                mask = mask & (series != "?")
+
+        elif operator == "contains":
+            mask = series.astype(str).str.contains(
+                str(value),
+                case=False,
+                na=False,
+            )
+
+        elif operator == "not_contains":
+            mask = ~series.astype(str).str.contains(
+                str(value),
+                case=False,
+                na=False,
+            )
+
+        elif operator in {
+            "greater_than",
+            "greater_or_equal",
+            "less_than",
+            "less_or_equal",
+            "between",
+        }:
+            if operator == "greater_than":
+                mask = numeric > value
+
+            elif operator == "greater_or_equal":
+                mask = numeric >= value
+
+            elif operator == "less_than":
+                mask = numeric < value
+
+            elif operator == "less_or_equal":
+                mask = numeric <= value
+
+            else:
+                lower, upper = value
+                mask = numeric.between(
+                    lower,
+                    upper,
+                )
+
+        else:
+            raise ValueError(
+                f"Unsupported filter operator: {operator}"
+            )
+
+        return df.loc[mask].copy()
 
     if operator == "equals":
         mask = series == value
@@ -648,21 +895,33 @@ def apply_filter(df, item):
             na=False,
         )
 
-    elif operator == "greater_than":
-        mask = series > value
+    elif operator in {
+        "greater_than",
+        "greater_or_equal",
+        "less_than",
+        "less_or_equal",
+        "between",
+    }:
+        numeric = numeric_series(series)
 
-    elif operator == "greater_or_equal":
-        mask = series >= value
+        if operator == "greater_than":
+            mask = numeric > value
 
-    elif operator == "less_than":
-        mask = series < value
+        elif operator == "greater_or_equal":
+            mask = numeric >= value
 
-    elif operator == "less_or_equal":
-        mask = series <= value
+        elif operator == "less_than":
+            mask = numeric < value
 
-    elif operator == "between":
-        lower, upper = value
-        mask = series.between(lower, upper)
+        elif operator == "less_or_equal":
+            mask = numeric <= value
+
+        else:
+            lower, upper = value
+            mask = numeric.between(
+                lower,
+                upper,
+            )
 
     elif operator == "in":
         mask = series.isin(value)
@@ -671,7 +930,9 @@ def apply_filter(df, item):
         mask = ~series.isin(value)
 
     else:
-        raise ValueError(f"Unsupported filter operator: {operator}")
+        raise ValueError(
+            f"Unsupported filter operator: {operator}"
+        )
 
     return df.loc[mask].copy()
 
@@ -681,25 +942,43 @@ def apply_rank(df, rank):
     direction = rank["direction"]
     limit = rank["limit"]
 
-    ranked = df.dropna(subset=[column]).copy()
+    numeric = numeric_series(df[column])
+
+    # Keep the original dataframe values, but use the temporary
+    # numeric representation for determining which rows can be ranked.
+    ranked = df.loc[numeric.notna()].copy()
+    ranked["_query_numeric_rank"] = numeric.loc[numeric.notna()]
 
     if ranked.empty:
-        return ranked
+        return ranked.drop(
+            columns=["_query_numeric_rank"],
+            errors="ignore",
+        )
 
     ascending = direction == "asc"
 
     ranked = ranked.sort_values(
-        by=column,
+        by="_query_numeric_rank",
         ascending=ascending,
         kind="mergesort",
     )
 
-    cutoff = ranked.iloc[min(limit, len(ranked)) - 1][column]
+    cutoff = ranked.iloc[
+        min(limit, len(ranked)) - 1
+    ]["_query_numeric_rank"]
 
     if ascending:
-        ranked = ranked[ranked[column] <= cutoff]
+        ranked = ranked[
+            ranked["_query_numeric_rank"] <= cutoff
+        ]
     else:
-        ranked = ranked[ranked[column] >= cutoff]
+        ranked = ranked[
+            ranked["_query_numeric_rank"] >= cutoff
+        ]
+
+    ranked = ranked.drop(
+        columns=["_query_numeric_rank"]
+    )
 
     return ranked.reset_index(drop=True)
 
@@ -720,8 +999,13 @@ def apply_aggregation(df, aggregation):
                 .reset_index(name="count")
             )
 
+        numeric = numeric_series(df[column])
+
+        aggregation_df = df.copy()
+        aggregation_df[column] = numeric
+
         return (
-            df.groupby(
+            aggregation_df.groupby(
                 group_by,
                 dropna=False,
             )[column]
@@ -730,9 +1014,18 @@ def apply_aggregation(df, aggregation):
         )
 
     if function == "count":
-        return pd.DataFrame({"count": [len(df)]})
+        return pd.DataFrame(
+            {
+                "count": [len(df)],
+            }
+        )
 
-    value = getattr(df[column], function)()
+    numeric = numeric_series(df[column])
+
+    value = getattr(
+        numeric,
+        function,
+    )()
 
     return pd.DataFrame(
         {
@@ -745,7 +1038,10 @@ def execute_query(query, df):
     result = df.copy()
 
     for item in query["filters"]:
-        result = apply_filter(result, item)
+        result = apply_filter(
+            result,
+            item,
+        )
 
     if query["rank"] is not None:
         result = apply_rank(
@@ -760,7 +1056,11 @@ def execute_query(query, df):
         )
 
     if query["select"]:
-        missing = [column for column in query["select"] if column not in result.columns]
+        missing = [
+            column
+            for column in query["select"]
+            if column not in result.columns
+        ]
 
         if missing:
             raise ValueError(
@@ -771,9 +1071,13 @@ def execute_query(query, df):
         result = result[query["select"]].copy()
 
     if query["limit"] is not None:
-        result = result.head(query["limit"]).copy()
+        result = result.head(
+            query["limit"]
+        ).copy()
 
-    return result.reset_index(drop=True)
+    return result.reset_index(
+        drop=True
+    )
 
 
 # ============================================================
@@ -788,12 +1092,16 @@ class Spinner:
         self.thread = None
 
     def _run(self):
-        frames = itertools.cycle(["◐", "◓", "◑", "◒"])
+        frames = itertools.cycle(
+            ["◐", "◓", "◑", "◒"]
+        )
 
         while self.running:
             frame = next(frames)
 
-            sys.stdout.write(f"\r{self.message} {frame}")
+            sys.stdout.write(
+                f"\r{self.message} {frame}"
+            )
             sys.stdout.flush()
 
             time.sleep(0.12)
@@ -814,7 +1122,9 @@ class Spinner:
         if self.thread is not None:
             self.thread.join()
 
-        sys.stdout.write("\r" + " " * 40 + "\r")
+        sys.stdout.write(
+            "\r" + " " * 40 + "\r"
+        )
         sys.stdout.flush()
 
 
@@ -849,7 +1159,11 @@ def generate_query(question, df):
                     },
                 },
                 temperature=0,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                extra_body={
+                    "chat_template_kwargs": {
+                        "enable_thinking": False
+                    }
+                },
             )
 
         except Exception as exc:
@@ -864,12 +1178,16 @@ def generate_query(question, df):
 
             if attempt >= MAX_RETRIES:
                 raise RuntimeError(
-                    "NVIDIA API rate limit persisted after " f"{MAX_RETRIES} retries."
+                    "NVIDIA API rate limit persisted after "
+                    f"{MAX_RETRIES} retries."
                 ) from exc
 
             delay = RETRY_DELAYS[attempt]
 
-            print(f"Rate limited by NVIDIA. " f"Retrying in {delay} seconds...")
+            print(
+                f"Rate limited by NVIDIA. "
+                f"Retrying in {delay} seconds..."
+            )
 
             time.sleep(delay)
             continue
@@ -888,19 +1206,26 @@ def generate_query(question, df):
         message = response.choices[0].message
 
         if not message.tool_calls:
-            raise ValueError("Model did not produce a query.")
+            raise ValueError(
+                "Model did not produce a query."
+            )
 
         tool_call = message.tool_calls[0]
 
         if tool_call.function.name != "query_cards":
-            raise ValueError(f"Unexpected tool: {tool_call.function.name}")
+            raise ValueError(
+                f"Unexpected tool: {tool_call.function.name}"
+            )
 
         try:
-            query = json.loads(tool_call.function.arguments)
+            query = json.loads(
+                tool_call.function.arguments
+            )
 
         except json.JSONDecodeError as exc:
             raise ValueError(
-                "Model returned invalid tool arguments: " f"{exc}"
+                "Model returned invalid tool arguments: "
+                f"{exc}"
             ) from exc
 
         return validate_query(
@@ -908,7 +1233,9 @@ def generate_query(question, df):
             df,
         )
 
-    raise RuntimeError("Unexpected retry state.")
+    raise RuntimeError(
+        "Unexpected retry state."
+    )
 
 
 # ============================================================
@@ -958,12 +1285,22 @@ def format_answer(query, result):
                 parts = []
 
                 for _, row in result.iterrows():
-                    label = " / ".join(str(row[column]) for column in group_by)
-                    parts.append(f"{label}: {int(row['count']):,}")
+                    label = " / ".join(
+                        str(row[column])
+                        for column in group_by
+                    )
+
+                    parts.append(
+                        f"{label}: {int(row['count']):,}"
+                    )
 
                 return "; ".join(parts) + "."
 
-            return f"There are {int(result.iloc[0]['count']):,} matching cards."
+            return (
+                f"There are "
+                f"{int(result.iloc[0]['count']):,} "
+                "matching cards."
+            )
 
         labels = {
             "mean": "average",
@@ -973,29 +1310,48 @@ def format_answer(query, result):
             "max": "maximum",
         }
 
-        label = labels.get(function, function)
+        label = labels.get(
+            function,
+            function,
+        )
 
         if group_by:
             parts = []
 
             for _, row in result.iterrows():
-                group = " / ".join(str(row[column_name]) for column_name in group_by)
-                parts.append(f"{group}: {format_number(row[column])}")
+                group = " / ".join(
+                    str(row[column_name])
+                    for column_name in group_by
+                )
+
+                parts.append(
+                    f"{group}: "
+                    f"{format_number(row[column])}"
+                )
 
             return (
                 f"The {label} {column} by "
-                f"{', '.join(group_by)} is: " + "; ".join(parts) + "."
+                f"{', '.join(group_by)} is: "
+                + "; ".join(parts)
+                + "."
             )
 
         value = result.iloc[0][column]
 
-        return f"The {label} {column} is {format_number(value)}."
+        return (
+            f"The {label} {column} is "
+            f"{format_number(value)}."
+        )
 
     if rank:
         column = rank["column"]
         direction = rank["direction"]
 
-        adjective = "highest" if direction == "desc" else "lowest"
+        adjective = (
+            "highest"
+            if direction == "desc"
+            else "lowest"
+        )
 
         if "Name" in result.columns:
             names = result["Name"].tolist()
@@ -1004,7 +1360,8 @@ def format_answer(query, result):
             if len(names) == 1:
                 return (
                     f"{names[0]} has the {adjective} "
-                    f"{column}, at {format_number(values[0])}."
+                    f"{column}, at "
+                    f"{format_number(values[0])}."
                 )
 
             value_groups = []
@@ -1022,39 +1379,55 @@ def format_answer(query, result):
                 )
 
             parts = [
-                f"{format_names(names)} at {value}" for value, names in value_groups
+                f"{format_names(names)} at {value}"
+                for value, names in value_groups
             ]
 
             return (
                 f"The cards with the {adjective} "
-                f"{column} are: " + "; ".join(parts) + "."
+                f"{column} are: "
+                + "; ".join(parts)
+                + "."
             )
 
     if "Name" in result.columns:
         if len(result) == 1:
             row = result.iloc[0]
+
             details = [
-                f"{column}: {format_number(row[column])}"
+                f"{column}: "
+                f"{format_number(row[column])}"
                 for column in result.columns
                 if column != "Name"
             ]
 
             if details:
-                return f"{row['Name']}: " + ", ".join(details) + "."
+                return (
+                    f"{row['Name']}: "
+                    + ", ".join(details)
+                    + "."
+                )
 
             return str(row["Name"])
 
         names = result["Name"].tolist()
 
         if len(names) <= 10:
-            return "Matching cards: " + format_names(names) + "."
+            return (
+                "Matching cards: "
+                + format_names(names)
+                + "."
+            )
 
         return (
             f"Found {len(names):,} matching cards. "
-            f"The first 10 are: {format_names(names[:10])}."
+            f"The first 10 are: "
+            f"{format_names(names[:10])}."
         )
 
-    return result.to_string(index=False)
+    return result.to_string(
+        index=False
+    )
 
 
 # ============================================================
@@ -1088,11 +1461,28 @@ def run_question(question, df):
     if result.empty:
         print("(empty)")
     else:
-        print(result.to_string(index=False))
+        print(
+            result.to_string(
+                index=False
+            )
+        )
 
     answer = format_answer(
         query,
         result,
+    )
+
+    dashboard_query = build_dashboard_query(
+        query,
+        df,
+    )
+
+    print("\nDashboard query:")
+    print(
+        json.dumps(
+            dashboard_query,
+            indent=2,
+        )
     )
 
     print("\nAnswer:")
@@ -1103,12 +1493,16 @@ def run_question(question, df):
         "query": query,
         "result": result,
         "answer": answer,
+        "dashboard_query": dashboard_query,
     }
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description=("Yu-Gi-Oh QA assistant using yugiquery data")
+        description=(
+            "Yu-Gi-Oh QA assistant using "
+            "yugiquery data"
+        )
     )
 
     parser.add_argument(
@@ -1129,7 +1523,10 @@ def parse_args():
         type=float,
         default=3.0,
         metavar="SECONDS",
-        help=("Delay between batch questions " "(default: 3 seconds)"),
+        help=(
+            "Delay between batch questions "
+            "(default: 3 seconds)"
+        ),
     )
 
     return parser.parse_args()
@@ -1138,24 +1535,39 @@ def parse_args():
 def main():
     args = parse_args()
 
-    print("Yu-Gi-Oh QA assistant using yugiquery data")
+    print(
+        "Yu-Gi-Oh QA assistant using "
+        "yugiquery data"
+    )
 
     df = load_cards_data()
 
-    print(f"Cards data loaded: {len(df):,} cards")
+    print(
+        f"Cards data loaded: {len(df):,} cards"
+    )
 
     if args.batch:
-        print(f"\nRunning {len(args.batch)} questions...")
+        print(
+            f"\nRunning {len(args.batch)} questions..."
+        )
 
         if args.batch_delay > 0:
-            print(f"Batch delay: " f"{args.batch_delay:g} seconds")
+            print(
+                f"Batch delay: "
+                f"{args.batch_delay:g} seconds"
+            )
 
         for number, question in enumerate(
             args.batch,
             start=1,
         ):
-            print("\n" + "=" * 80)
-            print(f"Question {number}/{len(args.batch)}")
+            print(
+                "\n" + "=" * 80
+            )
+
+            print(
+                f"Question {number}/{len(args.batch)}"
+            )
 
             try:
                 run_question(
@@ -1164,13 +1576,25 @@ def main():
                 )
 
             except Exception as exc:
-                print(f"\nError: {exc}")
+                print(
+                    f"\nError: {exc}"
+                )
 
-            if number < len(args.batch) and args.batch_delay > 0:
-                time.sleep(args.batch_delay)
+            if (
+                number < len(args.batch)
+                and args.batch_delay > 0
+            ):
+                time.sleep(
+                    args.batch_delay
+                )
 
-        print("\n" + "=" * 80)
-        print("Batch complete.")
+        print(
+            "\n" + "=" * 80
+        )
+
+        print(
+            "Batch complete."
+        )
 
         return
 
@@ -1183,9 +1607,14 @@ def main():
 
     while True:
         try:
-            question = input("\n> ").strip()
+            question = input(
+                "\n> "
+            ).strip()
 
-        except (EOFError, KeyboardInterrupt):
+        except (
+            EOFError,
+            KeyboardInterrupt,
+        ):
             print()
             break
 
@@ -1205,7 +1634,9 @@ def main():
             )
 
         except Exception as exc:
-            print(f"\nError: {exc}")
+            print(
+                f"\nError: {exc}"
+            )
 
 
 if __name__ == "__main__":
